@@ -1,0 +1,181 @@
+name: HACS Common Validation
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: "Conformance profile: 'hacs' (universal) or 'strict' (org uniformity)."
+        required: false
+        type: string
+        default: "strict"
+      category:
+        description: "HACS category override ('auto' detects from repo layout)."
+        required: false
+        type: string
+        default: "auto"
+      python_version:
+        description: "Python version for CI lint and tests."
+        required: false
+        type: string
+        default: "3.12"
+      test_dependencies:
+        description: "Optional space-separated extra pip packages for pytest."
+        required: false
+        type: string
+        default: ""
+      test_requirements_file:
+        description: "Optional path to a requirements file for pytest."
+        required: false
+        type: string
+        default: ""
+      run_pytest:
+        description: "Run pytest when a test suite is detected."
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    name: Detect HACS Category & Capabilities
+    runs-on: ubuntu-latest
+    outputs:
+      category: ${{ steps.info.outputs.category }}
+      has_python: ${{ steps.info.outputs.has_python }}
+      has_frontend_js: ${{ steps.info.outputs.has_frontend_js }}
+      has_pytest: ${{ steps.info.outputs.has_pytest }}
+      has_package_json: ${{ steps.info.outputs.has_package_json }}
+    steps:
+      - name: Check out caller repository
+        uses: actions/checkout@v4
+        with:
+          path: target
+          persist-credentials: false
+
+      - name: Check out hacs-conformance detector
+        uses: actions/checkout@v4
+        with:
+          repository: OtisPresley/hacs-conformance
+          ref: v1
+          path: scanner
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Detect repository category & capabilities
+        id: info
+        env:
+          INPUT_CATEGORY: ${{ inputs.category }}
+        run: |
+          DETECT_JSON="$(PYTHONPATH="${PWD}/scanner" python -m hacs_conformance target --detect-only)"
+          export DETECT_JSON
+          echo "${DETECT_JSON}"
+          python - << 'PYEOF'
+          import json, os
+          data = json.loads(os.environ["DETECT_JSON"])
+          override = os.environ.get("INPUT_CATEGORY", "auto")
+          cat = data["category"] if override == "auto" else override
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"category={cat}\n")
+              fh.write(f"has_python={'true' if data['has_python'] else 'false'}\n")
+              fh.write(f"has_frontend_js={'true' if data['has_frontend_js'] else 'false'}\n")
+              fh.write(f"has_pytest={'true' if data['has_pytest'] else 'false'}\n")
+              fh.write(f"has_package_json={'true' if data['has_package_json'] else 'false'}\n")
+          PYEOF
+
+  conformance:
+    name: HACS Conformance (${{ inputs.profile }})
+    needs: detect
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out caller repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run HACS Conformance Scanner
+        uses: OtisPresley/hacs-conformance@v1
+        with:
+          category: ${{ needs.detect.outputs.category }}
+          profile: ${{ inputs.profile }}
+          check_remote: "true"
+
+  hacs:
+    name: Validate with HACS
+    needs: detect
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out caller repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: HACS validation
+        uses: hacs/action@main
+        with:
+          category: ${{ needs.detect.outputs.category }}
+
+  hassfest:
+    name: Validate with hassfest
+    needs: detect
+    if: needs.detect.outputs.category == 'integration'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out caller repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run hassfest validation
+        uses: home-assistant/actions/hassfest@master
+
+  ci:
+    name: Python Lint & Tests
+    needs: detect
+    if: needs.detect.outputs.has_python == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out caller repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Install lint and test dependencies
+        env:
+          EXTRA_DEPS: ${{ inputs.test_dependencies }}
+          REQ_FILE: ${{ inputs.test_requirements_file }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --no-cache-dir ruff pytest pyyaml
+          if [[ -n "${REQ_FILE}" && -f "${REQ_FILE}" ]]; then
+            python -m pip install --no-cache-dir -r "${REQ_FILE}"
+          fi
+          if [[ -n "${EXTRA_DEPS}" ]]; then
+            # shellcheck disable=SC2086
+            python -m pip install --no-cache-dir ${EXTRA_DEPS}
+          fi
+
+      - name: Lint with Ruff
+        run: ruff check .
+
+      - name: Compile Python sources
+        run: |
+          if [ -d custom_components ]; then
+            python -m compileall -q custom_components
+          elif [ -d apps ]; then
+            python -m compileall -q apps
+          fi
+
+      - name: Run pytest
+        if: inputs.run_pytest && needs.detect.outputs.has_pytest == 'true'
+        run: pytest -q
