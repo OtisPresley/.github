@@ -98,11 +98,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check out companion Wiki (if present)
+        id: wiki
+        if: inputs.profile == 'strict' && needs.detect.outputs.category == 'integration'
+        run: |
+          if git clone --depth 1 "https://github.com/${GITHUB_REPOSITORY}.wiki.git" "${RUNNER_TEMP}/wiki" 2>/dev/null; then
+            echo "path=${RUNNER_TEMP}/wiki" >> "${GITHUB_OUTPUT}"
+          else
+            echo "path=" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Run HACS Conformance Scanner
         uses: OtisPresley/hacs-conformance@v1
         with:
           category: ${{ needs.detect.outputs.category }}
           profile: ${{ inputs.profile }}
+          wiki_path: ${{ steps.wiki.outputs.path }}
           check_remote: "true"
 
   hacs:
